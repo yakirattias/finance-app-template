@@ -26,10 +26,12 @@ async function main() {
   data.bankSync ??= {};
   const now = israelNow();
 
-  // The schedule fires at both 06:00 and 07:00 UTC so that one of them is 09:00 in Israel
-  // in summer and in winter. Skip the early one and any repeat on the same day.
-  if (!APPLY_ONLY && SCHEDULED && (now.hour < 9 || data.bankSync.lastScheduledDay === now.day)) {
-    console.log(`Skipping scheduled run (Israel ${now.day} ${now.hour}:00).`);
+  // The schedule fires several times a day (GitHub often runs it hours late). Before 09:00 Israel time it waits;
+  // after a successful run it skips the rest of the day; after a failure the next slot tries again, up to 3 tries a day
+  // (more failed logins could make the card company lock the account).
+  const fails = data.bankSync.scheduledFails?.day === now.day ? data.bankSync.scheduledFails.n : 0;
+  if (!APPLY_ONLY && SCHEDULED && (now.hour < 9 || data.bankSync.lastScheduledDay === now.day || fails >= 3)) {
+    console.log(`Skipping scheduled run (Israel ${now.day} ${now.hour}:00${fails >= 3 ? ", 3 failed tries today" : ""}).`);
     return;
   }
   // a fresh repo with no cards connected yet: nothing to do, and not an error (no failure emails)
@@ -42,8 +44,8 @@ async function main() {
     const startDate = new Date(Date.now() - DAYS_BACK * 86400000);
     // configuration problems are reported per account, so the app can say exactly what to fix
     scraped = problems.map((p) => ({ provider: p.key, name: p.name, ok: false, error: p.error }));
-    for (const p of ACTIVE) {
-      console.log(`Scraping ${p.key} since ${startDate.toISOString().slice(0, 10)}…`);
+    for (const p of ACTIVE) for (let attempt = 1; attempt <= 2; attempt++) {
+      console.log(`Scraping ${p.key} since ${startDate.toISOString().slice(0, 10)}${attempt > 1 ? ` (try ${attempt})` : ""}…`);
       const scraper = createScraper({
         companyId: p.company,
         startDate,
@@ -52,20 +54,26 @@ async function main() {
         timeout: 120000,
         args: ["--no-sandbox", "--disable-setuid-sandbox"],
       });
+      let result;
       try {
         const res = await scraper.scrape(p.credentials);
         if (!res.success) {
           console.error(`${p.key} failed: ${res.errorType} ${res.errorMessage || ""}`);
           // keep the scraper's message (no credentials in it) so the app can show why it failed
           const msg = String(res.errorMessage || "").replace(/\s+/g, " ").slice(0, 300);
-          scraped.push({ provider: p.key, name: p.name, ok: false, error: [res.errorType || "UNKNOWN", msg].filter(Boolean).join(": ") });
+          result = { provider: p.key, name: p.name, ok: false, error: [res.errorType || "UNKNOWN", msg].filter(Boolean).join(": ") };
         } else {
-          scraped.push({ provider: p.key, name: p.name, ok: true, txns: toAppTxns(res.accounts, p.key) });
+          result = { provider: p.key, name: p.name, ok: true, txns: toAppTxns(res.accounts, p.key) };
         }
       } catch (e) {
         console.error(`${p.key} crashed: ${e.message}`);
-        scraped.push({ provider: p.key, name: p.name, ok: false, error: e.message.slice(0, 200) });
+        result = { provider: p.key, name: p.name, ok: false, error: e.message.slice(0, 200) };
       }
+      // sites often block or time out once and then let us in: one more try after a pause, unless the problem is the login itself
+      const loginProblem = /INVALID_PASSWORD|CHANGE_PASSWORD|ACCOUNT_BLOCKED|TWO_FACTOR|OTP/i.test(result.error || "");
+      if (result.ok || loginProblem || attempt === 2) { scraped.push({ ...result, tries: attempt }); break; }
+      console.log(`${p.key}: waiting a minute before trying again…`);
+      await new Promise((r) => setTimeout(r, 60000));
     }
     // kept so the merge can be re-applied on top of a newer data file if the push races an app edit
     await writeFile(SCRAPED, JSON.stringify(scraped));
@@ -85,14 +93,17 @@ async function main() {
     ...data.bankSync,
     lastRun: ranAt,
     lastResults: [...prev, ...results.map((r) => ({ ...r, at: ranAt, trigger: SCHEDULED ? "schedule" : "manual" }))],
-    ...(SCHEDULED ? { lastScheduledDay: now.day } : {}),
+    // a scheduled day counts as done only once something worked; failures leave room for the next slot
+    ...(SCHEDULED && !APPLY_ONLY && results.some((r) => r.ok) ? { lastScheduledDay: now.day } : {}),
+    ...(SCHEDULED && !APPLY_ONLY && !results.some((r) => r.ok) ? { scheduledFails: { day: now.day, n: fails + 1 } } : {}),
   };
   data.updatedAt = new Date().toISOString();
   await writeFile(DATA, JSON.stringify(data, null, 2) + "\n");
 
   const added = results.reduce((a, r) => a + (r.added || 0), 0);
   console.log(`Done. ${added} new transactions.`);
-  if (results.length && results.every((r) => !r.ok)) process.exitCode = 1;
+  // a red run in GitHub when nothing worked; the re-apply step must not fail, or the error would never be saved
+  if (!APPLY_ONLY && results.length && results.every((r) => !r.ok)) process.exitCode = 1;
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
